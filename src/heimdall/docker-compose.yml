@@ -1,0 +1,327 @@
+# ============================================================
+# Heimdall 2.8.9 for TOS 7 (#1122)
+# - Upstream: https://github.com/linuxserver/Heimdall
+#   (MIT, see upstream-LICENSE.txt; GitHub API says MIT, the
+#   LICENSE text itself settles it).
+#   Image definition: https://github.com/linuxserver/docker-heimdall
+#   (GPL-3.0; OCI label GPL-3.0-only reflects the image
+#   definition repo, not the app — see research section 2).
+# - Image: linuxserver/heimdall:2.8.9 on Docker Hub.
+#   Measured via the Hub + registry APIs on 2026-12-29: amd64
+#   53,419,251 B
+#   sha256:b4de168dd83f033323a66180302963a44cf0f3d03104388f4ba951651e388604,
+#   arm64 54,130,483 B
+#   sha256:e47b5da3db826327b549e82f550581337ae835895c5b3a5c6f7561e8b2a414e7;
+#   manifest index sha256:0f00529a3cc34bcf5f05b0f2d6908e91af61d05239e49b9825c9bb74ae78c032.
+#   The version tag 2.8.9 is pinned; latest is prohibited.
+#   The pool file named 2.8.8 (runtipi), but 2.8.9 was released
+#   2026-12-27 on both arches and is the latest GitHub release,
+#   so 2.8.9 is used here. 2.8.8 is superseded.
+# - License: MIT per the upstream app repo (linuxserver/Heimdall
+#   LICENSE, v2.8.9 tag, sha256 8e2c0e0b...). The image OCI label
+#   says GPL-3.0-only, which is the docker-heimdall repo's
+#   license; the shipped app code is MIT.
+# - Single container, one published port: dashboard on 80 inside
+#   (remapped to 8080 by the bridge, uid 1000 cannot bind
+#   privileged ports), 19737 on the NAS. Port 443 serves the
+#   same dashboard over self-signed HTTPS and is NOT published
+#   (runtipi publishes 80 only, same shape).
+# - Data: /config holds www/ (avatars, backgrounds, icons, logs,
+#   SupportedApps, app.sqlite, .env, searchproviders.yaml),
+#   log/ (heimdall, nginx, php), nginx/ (nginx.conf, ssl.conf,
+#   site-confs/default.conf), keys/ (self-signed cert.crt/key),
+#   php/ (php-local.ini, www2.conf). All under the app data
+#   folder. SQLite is /config/www/app.sqlite, reached from the
+#   code via the database/app.sqlite symlink.
+# - Non-root: the stock entrypoint is s6-overlay /init. The
+#   image runs its services as user abc (uid 911) via
+#   s6-setuidgid and its init script chowns /config (lsiown)
+#   and moves /app/www-tmp to /app/www — all root-only, so the
+#   stock init cannot run as uid 1000. This package therefore
+#   uses an inline entrypoint that bypasses /init entirely and
+#   runs nginx + php-fpm85 + the queue worker directly (same
+#   bridge pattern as Deluge #1013 and calibre-web #1112):
+#   CONFIG_DIR probe (D18 live-dir fallback) -> copy the app
+#   code from /app/www-tmp to a writable container-local dir
+#   (mv is impossible: /app is root-owned) -> symlinks into
+#   $CONFIG_DIR/www -> .env copy + key:generate -> nginx/php
+#   config samples + self-signed cert -> live nginx/php-fpm
+#   configs (listen 80 -> 8080, php-fpm user/group override to
+#   1000 via www2.conf) -> php-fpm, queue worker, nginx. The
+#   app itself then runs as uid 1000. No capabilities are added,
+#   no privileged, no host network. The queue worker is not
+#   supervised: if it exits, supported-app refresh stops but
+#   the dashboard keeps working.
+# - Auth (S4): NO password by default. The seeded admin user
+#   (admin/admin@test.com) has a null password, so anyone who
+#   can reach port 19737 can view AND change the dashboard,
+#   including its settings and users, until an admin password
+#   is set in Users settings. Use on a trusted LAN only.
+#   Registration is disabled upstream. htpasswd via nginx is
+#   possible (see upstream README) but not enabled here.
+# - Secrets (F10): no literal secret is baked into this file.
+#   APP_KEY is generated on first start by artisan
+#   key:generate into /config/www/.env. No password file
+#   exists (there is no password by default).
+# - External connections (C8, verified true against upstream
+#   v2.8.9): no telemetry; no automatic self-update check. The
+#   queue worker refreshes supported-app metadata via the
+#   GitHub API for apps you have added (first boot / DB
+#   update). Website lookups, favicons and enhanced-app stats
+#   fetch only URLs you supply, through SafeUrlFetcher, which
+#   refuses private/reserved addresses unless
+#   ALLOW_INTERNAL_REQUESTS is set (this package leaves it
+#   false). The search bar sends your query to the search
+#   engine you choose only when you search.
+# - /tmp is intentionally NOT bind-mounted: the image's own
+#   /tmp stays writable for the app code copy, the nginx temp
+#   paths and the live-dir fallback even if a TOS /tmp volume
+#   were root-owned in the review lab.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: linuxserver/heimdall:2.8.9
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/config:/config
+    ports:
+      - "19737:8080"
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1122.md section 4).
+    # Runs as uid 1000. Replaces the stock s6 /init, which
+    # needs root (lsiown chown, s6-setuidgid abc, /run
+    # ownership, mv of /app/www-tmp into root-owned /app).
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    # HEIMDALL_PORT is the container-side HTTP port the bridge
+    # makes nginx listen on (8080; uid 1000 cannot bind 80).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        #!/bin/sh
+        # Heimdall 2.8.9 inline entrypoint.
+        # Mirrors the stock order (init-nginx, init-php,
+        # init-keygen, init-heimdall-config, then svc-nginx,
+        # svc-php-fpm, svc-queue) minus the root-only steps
+        # (lsiown chown, s6-setuidgid abc, /run ownership,
+        # mv into /app). All paths below are absolute.
+        set -eu
+        export HOME=/tmp
+        export TMPDIR=/tmp
+        export TZ=UTC
+        PORT="$${HEIMDALL_PORT:-8080}"
+        # CONFIG_DIR probe: the review lab creates appdata
+        # root-owned (D18 pattern), so fall back to a live dir
+        # under /tmp when /config is not writable. On a normal
+        # install /config is used.
+        if touch /config/.wprobe 2>/dev/null; then
+          rm -f /config/.wprobe
+          CONFIG_DIR=/config
+        else
+          CONFIG_DIR=/tmp/heimdall-live
+          mkdir -p "$$CONFIG_DIR"
+          # Take in readable existing settings first, so an
+          # upgrade keeps its dashboard and password. cp -a
+          # copies the source dir mode too, so re-add write
+          # permission right after (HabitTrove trap: a 555
+          # source would make the live dir read-only).
+          for d in www nginx log keys php; do
+            if [ -d "/config/$$d" ]; then
+              mkdir -p "$$CONFIG_DIR/$$d"
+              cp -a "/config/$$d/." "$$CONFIG_DIR/$$d/" 2>/dev/null || true
+            fi
+          done
+          chmod -R u+w "$$CONFIG_DIR"
+        fi
+        export CONFIG_DIR
+        # Directories the stock init scripts create.
+        mkdir -p "$$CONFIG_DIR/www/avatars" "$$CONFIG_DIR/www/backgrounds" "$$CONFIG_DIR/www/icons" "$$CONFIG_DIR/www/logs" "$$CONFIG_DIR/www/SupportedApps" "$$CONFIG_DIR/log/heimdall" "$$CONFIG_DIR/log/nginx" "$$CONFIG_DIR/log/php" "$$CONFIG_DIR/nginx/site-confs" "$$CONFIG_DIR/keys" "$$CONFIG_DIR/php"
+        mkdir -p /tmp/nginx /tmp/nginx-proxy /tmp/nginx-fastcgi /tmp/nginx-uwsgi /tmp/nginx-scgi /tmp/nginx-proxy-cache /tmp/nginx-fcgi-cache /tmp/nginx-scgi-cache /tmp/nginx-uwsgi-cache
+        # App code placement: /app/www exists only after a stock
+        # run moved it there. Otherwise COPY /app/www-tmp to a
+        # writable container-local dir (mv is impossible: /app
+        # is root-owned). The copy persists across restarts of
+        # the same container and is re-made on recreate.
+        if [ -d /app/www ] && [ -f /app/www/artisan ]; then
+          CODE_DIR=/app/www
+        else
+          CODE_DIR=/tmp/heimdall-code/www
+          # Both markers must exist: a copy interrupted
+          # mid-flight (wave261 run 2/3: two harness runs
+          # sharing one rootfs) leaves artisan without
+          # .env.example, so re-copy from scratch.
+          if [ ! -f "$$CODE_DIR/artisan" ] || [ ! -f "$$CODE_DIR/.env.example" ]; then
+            rm -rf "$$CODE_DIR"
+            mkdir -p "$$CODE_DIR"
+            cp -a /app/www-tmp/. "$$CODE_DIR/"
+          fi
+        fi
+        export CODE_DIR
+        # Symlinks into $CONFIG_DIR/www (stock
+        # init-heimdall-config order). A real file where a link
+        # belongs is removed first, as stock does.
+        for pair in "storage/app/public/avatars:avatars" "storage/app/public/backgrounds:backgrounds" "storage/app/public/icons:icons" "storage/logs:logs" "app/SupportedApps:SupportedApps" "database/app.sqlite:app.sqlite" ".env:.env"; do
+          link="$${pair%%:*}"
+          name="$${pair##*:}"
+          # Re-point a stale link: on a D18 fallback start the
+          # config dir moves to /tmp/heimdall-live, but links
+          # made on an earlier start still point at /config --
+          # the app then writes laravel.log (and reads .env)
+          # through the dead /config path and dies with
+          # Permission denied (wave261 run 4, C1/C2). A link
+          # whose target already matches is left alone.
+          if [ -L "$$CODE_DIR/$$link" ]; then
+            if [ "$$(readlink "$$CODE_DIR/$$link")" != "$$CONFIG_DIR/www/$$name" ]; then
+              rm -f "$$CODE_DIR/$$link"
+            fi
+          elif [ -e "$$CODE_DIR/$$link" ]; then
+            rm -rf "$$CODE_DIR/$$link"
+          fi
+          if [ ! -L "$$CODE_DIR/$$link" ]; then
+            mkdir -p "$$(dirname "$$CODE_DIR/$$link")"
+            ln -s "$$CONFIG_DIR/www/$$name" "$$CODE_DIR/$$link"
+          fi
+        done
+        # searchproviders.yaml (stock: orig copy, then link).
+        if [ ! -f "$$CODE_DIR/storage/app/searchproviders.yaml.orig" ] && [ -f "$$CODE_DIR/storage/app/searchproviders.yaml" ]; then
+          cp "$$CODE_DIR/storage/app/searchproviders.yaml" "$$CODE_DIR/storage/app/searchproviders.yaml.orig"
+        fi
+        if [ ! -f "$$CONFIG_DIR/www/searchproviders.yaml" ] && [ -f "$$CODE_DIR/storage/app/searchproviders.yaml.orig" ]; then
+          cp "$$CODE_DIR/storage/app/searchproviders.yaml.orig" "$$CONFIG_DIR/www/searchproviders.yaml"
+        fi
+        if [ -f "$$CONFIG_DIR/www/searchproviders.yaml" ]; then
+          rm -rf "$$CODE_DIR/storage/app/searchproviders.yaml"
+          if [ ! -L "$$CODE_DIR/storage/app/searchproviders.yaml" ]; then
+            ln -s "$$CONFIG_DIR/www/searchproviders.yaml" "$$CODE_DIR/storage/app/searchproviders.yaml"
+          fi
+        fi
+        # .env: copy the example and generate APP_KEY on first
+        # start (stock runs key:generate as abc; here as uid
+        # 1000). The first artisan run also boots the app, which
+        # migrates + seeds the SQLite database.
+        if [ ! -f "$$CONFIG_DIR/www/.env" ]; then
+          cp "$$CODE_DIR/.env.example" "$$CONFIG_DIR/www/.env"
+          chmod 644 "$$CONFIG_DIR/www/.env"
+          # Queue driver BEFORE the first artisan call: the app
+          # boot dispatches ProcessApps when no application
+          # exists yet, and with the stock sync driver that
+          # runs inline. With the database driver the job goes
+          # to the queue worker instead (wave261 run 1/2: the
+          # first-boot fetch failing under set -e killed the
+          # wrapper right after key:generate). Guarded so a
+          # restart does not rewrite .env (mtime churn tripped
+          # the Phase B check in wave261 run 4).
+          grep -q '^QUEUE_DRIVER=sync\|^QUEUE_CONNECTION=sync' "$$CONFIG_DIR/www/.env" && sed -i -e 's/^QUEUE_DRIVER=sync/QUEUE_DRIVER=database/' -e 's/^QUEUE_CONNECTION=sync/QUEUE_CONNECTION=database/' "$$CONFIG_DIR/www/.env"
+          (cd "$$CODE_DIR" && php artisan key:generate --no-interaction)
+        fi
+        grep -q '^QUEUE_DRIVER=sync\|^QUEUE_CONNECTION=sync' "$$CONFIG_DIR/www/.env" && sed -i -e 's/^QUEUE_DRIVER=sync/QUEUE_DRIVER=database/' -e 's/^QUEUE_CONNECTION=sync/QUEUE_CONNECTION=database/' "$$CONFIG_DIR/www/.env"
+        # nginx + php config samples (stock init-nginx /
+        # init-php order: copy samples only if missing).
+        if [ ! -f "$$CONFIG_DIR/nginx/nginx.conf" ]; then
+          cp /defaults/nginx/nginx.conf.sample "$$CONFIG_DIR/nginx/nginx.conf"
+        fi
+        if [ ! -f "$$CONFIG_DIR/nginx/ssl.conf" ]; then
+          cp /defaults/nginx/ssl.conf.sample "$$CONFIG_DIR/nginx/ssl.conf"
+        fi
+        if [ ! -f "$$CONFIG_DIR/nginx/site-confs/default.conf" ]; then
+          cp /defaults/nginx/site-confs/default.conf.sample "$$CONFIG_DIR/nginx/site-confs/default.conf"
+        fi
+        touch "$$CONFIG_DIR/log/nginx/access.log" "$$CONFIG_DIR/log/nginx/error.log"
+        touch "$$CONFIG_DIR/log/php/error.log"
+        if [ ! -f "$$CONFIG_DIR/nginx/resolver.conf" ] || ! grep -q 'resolver' "$$CONFIG_DIR/nginx/resolver.conf" 2>/dev/null; then
+          RESOLVER=""
+          for ns in $$(awk '$1 == "nameserver" {print $2}' /etc/resolv.conf); do
+            case "$$ns" in
+              *.*.*.*) RESOLVER="$$RESOLVER $$ns" ;;
+            esac
+          done
+          if [ -z "$$RESOLVER" ]; then RESOLVER="127.0.0.11"; fi
+          printf '# This file is auto-generated only on first start, based on the container%s /etc/resolv.conf file. Feel free to modify it as you wish.\n\nresolver %s valid=30s;\n' "'" "$$RESOLVER" > "$$CONFIG_DIR/nginx/resolver.conf"
+        fi
+        if [ ! -f "$$CONFIG_DIR/nginx/worker_processes.conf" ]; then
+          printf 'worker_processes %s;\n' "$$(nproc)" > "$$CONFIG_DIR/nginx/worker_processes.conf"
+        fi
+        if [ ! -f "$$CONFIG_DIR/php/php-local.ini" ]; then
+          printf '; Edit this file to override php.ini directives\n\ndate.timezone = %s\n' "$${TZ:-UTC}" > "$$CONFIG_DIR/php/php-local.ini"
+        fi
+        if [ ! -f "$$CONFIG_DIR/php/www2.conf" ]; then
+          printf '; Edit this file to override www.conf and php-fpm.conf directives and restart the container\n\n; Pool name\n[www]\n\n' > "$$CONFIG_DIR/php/www2.conf"
+        fi
+        # php-fpm runs as uid 1000, not abc (911): the stock
+        # www.conf says user = abc, which a non-root master
+        # cannot setuid to. www2.conf is the stock override
+        # mechanism (php-fpm.conf includes /config/php/*.conf
+        # last), so put the override there.
+        if ! grep -q '^user =' "$$CONFIG_DIR/php/www2.conf"; then
+          printf 'user = 1000\ngroup = 1000\nlisten = 127.0.0.1:9000\n' >> "$$CONFIG_DIR/php/www2.conf"
+        fi
+        # Self-signed cert (stock init-keygen order).
+        if [ ! -f "$$CONFIG_DIR/keys/cert.key" ] || [ ! -f "$$CONFIG_DIR/keys/cert.crt" ]; then
+          rm -f "$$CONFIG_DIR/keys/cert.key" "$$CONFIG_DIR/keys/cert.crt"
+          openssl req -new -x509 -days 3650 -nodes -out "$$CONFIG_DIR/keys/cert.crt" -keyout "$$CONFIG_DIR/keys/cert.key" -subj "/C=US/ST=CA/L=Carlsbad/O=Linuxserver.io/OU=LSIO Server/CN=*" -addext "subjectAltName = DNS:localhost"
+        fi
+        # Live nginx + php-fpm configs: rewrite /config/ paths
+        # to $CONFIG_DIR, point the site conf at the live dir,
+        # remap listen 80 -> $PORT and drop the 443 listeners
+        # (443 is not published).
+        RUN_DIR=/tmp/heimdall-run
+        mkdir -p "$$RUN_DIR/nginx/site-confs"
+        sed "s|/config/|$$CONFIG_DIR/|g" "$$CONFIG_DIR/nginx/nginx.conf" > "$$RUN_DIR/nginx/nginx.conf"
+        # The sample ships `daemon off;` (line 97) and `pid
+        # /run/nginx.pid;` (line 98); the exec -g adds daemon
+        # off again, so nginx dies with a duplicate-directive
+        # emerg (wave261 run 1). Drop the sample's daemon line
+        # and point its pid at /tmp (grav wave260 precedent).
+        sed -i -e '/^daemon off;/d' -e 's|^pid /run/nginx.pid;|pid /tmp/nginx.pid;|' "$$RUN_DIR/nginx/nginx.conf"
+        sed -i "s|$$CONFIG_DIR/nginx/site-confs/\*.conf|$$RUN_DIR/nginx/site-confs/*.conf|" "$$RUN_DIR/nginx/nginx.conf"
+        sed -e "s|/config/|$$CONFIG_DIR/|g" -e "s|/app/www/public|$$CODE_DIR/public|g" "$$CONFIG_DIR/nginx/site-confs/default.conf" > "$$RUN_DIR/nginx/site-confs/default.conf"
+        # ssl.conf carries absolute /config/keys/cert paths
+        # (sample lines 3-4) and is never rewritten by the
+        # seds above, so in a D18 fallback nginx still reads
+        # the (unreadable) /config keys and dies with an
+        # emerg (wave261 run 6, C2). Copy it to RUN_DIR with
+        # the paths rewritten and point the site conf at it.
+        sed "s|/config/|$$CONFIG_DIR/|g" "$$CONFIG_DIR/nginx/ssl.conf" > "$$RUN_DIR/nginx/ssl.conf"
+        sed -i "s|$$CONFIG_DIR/nginx/ssl.conf|$$RUN_DIR/nginx/ssl.conf|" "$$RUN_DIR/nginx/site-confs/default.conf"
+        sed -i -e '/listen 443 ssl/d' -e '/listen \[::\]:443 ssl/d' -e '/listen 443 quic/d' -e '/listen \[::\]:443 quic/d' -e "s/listen 80 default_server;/listen $$PORT default_server;/" -e "s/listen \[::\]:80 default_server;/listen [::]:$$PORT default_server;/" "$$RUN_DIR/nginx/site-confs/default.conf"
+        sed "s|/config/|$$CONFIG_DIR/|g" /etc/php85/php-fpm.conf > "$$RUN_DIR/php-fpm.conf"
+        # Start php-fpm in the background, wait until its
+        # socket answers, then the queue worker, then exec
+        # nginx in the foreground (same binaries and flags as
+        # the stock s6 service definitions, minus setuidgid).
+        /usr/sbin/php-fpm85 -F -y "$$RUN_DIR/php-fpm.conf" &
+        PHP_FPM_PID=$$!
+        i=0
+        while [ "$$i" -lt 30 ]; do
+          if php -r '$$s=@fsockopen("127.0.0.1",9000); if($$s){fclose($$s); exit(0);} exit(1);' 2>/dev/null; then
+            break
+          fi
+          sleep 1
+          i=$$((i + 1))
+        done
+        if ! php -r '$$s=@fsockopen("127.0.0.1",9000); if($$s){fclose($$s); exit(0);} exit(1);' 2>/dev/null; then
+          echo "php-fpm did not answer on 9000 within 30s" >&2
+          kill "$$PHP_FPM_PID" 2>/dev/null || true
+          exit 1
+        fi
+        (cd "$$CODE_DIR" && php artisan queue:work database --sleep=3 --tries=3) &
+        exec /usr/sbin/nginx -c "$$RUN_DIR/nginx/nginx.conf" -g 'daemon off;'
+    # Healthcheck: the image ships no HEALTHCHECK, so probe
+    # the /health endpoint (returns {"status":"ok",...}).
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+
+x-app-meta:
+  web:
+    port: 19737
+    protocol: http
